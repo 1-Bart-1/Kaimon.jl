@@ -59,6 +59,7 @@ mutable struct REPLConnection
     connected_at::DateTime
     last_seen::DateTime
     last_ping::DateTime
+    last_tool_call::DateTime     # last real tool call / eval; drives idle reaping
     tool_call_count::Int
     pending_queue::Vector{Any}
     session_tools::Vector{Dict{String,Any}}  # Tool metadata from pong (dynamic)
@@ -114,6 +115,7 @@ function REPLConnection(;
         t,
         t,
         t,
+        t,
         0,
         [],
         session_tools,
@@ -128,6 +130,19 @@ function REPLConnection(;
         spawned_by,
         auth_token,
     )
+end
+
+"""
+    _note_tool_activity!(conn::REPLConnection)
+
+Record a real tool call / evaluation against `conn`: bump its counter and stamp
+`last_tool_call`. Health-check pings deliberately do not call this, so an
+otherwise-untouched gate keeps ageing toward the idle-reap limit.
+"""
+function _note_tool_activity!(conn::REPLConnection)
+    conn.tool_call_count += 1
+    conn.last_tool_call = now()
+    return nothing
 end
 
 """TCP sessions have no local socket file — identified by empty socket_path."""
@@ -410,6 +425,23 @@ function _record_eval_done!(mgr::ConnectionManager, eval_id::String, status::Sym
 end
 
 # ── PID & Stale Session Helpers ──────────────────────────────────────────────
+
+"""
+    _should_reap_idle_gate(conn::REPLConnection, reap_secs::Int) -> Bool
+
+Whether `conn` has been idle (no tool calls or evals — only health pings) for at
+least `reap_secs` seconds and is therefore eligible for automatic shutdown.
+Gates that are evaluating, stalled, paused at a breakpoint, or marked
+`allow_restart=false` (e.g. extension gates) are never reaped. `reap_secs <= 0`
+disables reaping.
+"""
+function _should_reap_idle_gate(conn::REPLConnection, reap_secs::Int)
+    reap_secs > 0 || return false
+    conn.status == :connected || return false
+    conn.allow_restart || return false
+    conn.debug_paused && return false
+    return (now() - conn.last_tool_call) >= Second(reap_secs)
+end
 
 """
     _is_pid_alive(pid::Int) -> Bool
@@ -1022,7 +1054,7 @@ function eval_remote(
     result = _req_send_recv(conn, request; caller_timeout = timeout_ms / 1000.0)
 
     if result.ok
-        conn.tool_call_count += 1
+        _note_tool_activity!(conn)
         return result.response
     else
         return (
@@ -1204,7 +1236,7 @@ function eval_remote_async(
                 bp_file = get(bp_info, :file, "unknown")
                 bp_line = get(bp_info, :line, 0)
                 n_locals = length(get(bp_info, :locals, Dict()))
-                conn.tool_call_count += 1
+                _note_tool_activity!(conn)
                 return (
                     stdout = "",
                     stderr = "",
@@ -1224,7 +1256,7 @@ function eval_remote_async(
                         backtrace = nothing,
                     )
                 end
-                conn.tool_call_count += 1
+                _note_tool_activity!(conn)
                 return result
             elseif ch == "eval_error"
                 result = try
@@ -1238,7 +1270,7 @@ function eval_remote_async(
                         backtrace = nothing,
                     )
                 end
-                conn.tool_call_count += 1
+                _note_tool_activity!(conn)
                 return result
             end
         end
@@ -1593,9 +1625,20 @@ function start!(mgr::ConnectionManager)
                 end
 
                 to_remove = REPLConnection[]
+                reap_secs = get_gate_idle_reap_seconds()
 
                 for conn in conns
                     sid = conn.session_id
+
+                    if _should_reap_idle_gate(conn, reap_secs)
+                        name = isempty(conn.display_name) ? sid : conn.display_name
+                        @info "Reaping idle gate session" session=name pid=conn.pid idle_secs=reap_secs
+                        try; send_shutdown!(conn); catch; end
+                        disconnect!(conn)
+                        delete!(pending_pings, sid)
+                        push!(to_remove, conn)
+                        continue
+                    end
 
                     if conn.status in (:connected, :evaluating, :stalled)
                         # Collect result from previous ping if ready
@@ -2015,7 +2058,7 @@ function _call_session_tool(conn::REPLConnection, tool_name::String, args::Dict)
     )
     result = _req_send_recv(conn, request; caller_timeout = 30.0)
     if result.ok
-        conn.tool_call_count += 1
+        _note_tool_activity!(conn)
         resp_type = get(result.response, :type, :error)
         if resp_type == :error
             return "Error: $(get(result.response, :message, "unknown"))"
@@ -2122,10 +2165,10 @@ function _call_session_tool_async(
             if ch == "tool_progress"
                 on_progress !== nothing && on_progress(data)
             elseif ch == "tool_complete"
-                conn.tool_call_count += 1
+                _note_tool_activity!(conn)
                 return data
             elseif ch == "tool_error"
-                conn.tool_call_count += 1
+                _note_tool_activity!(conn)
                 return "Error: $data"
             end
         end
